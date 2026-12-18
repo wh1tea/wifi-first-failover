@@ -1,0 +1,13 @@
+# Runtime files created when the scripts are run from the repository root
+failover.log
+failover.log.old
+status.json
+status.dryrun.json
+metrics-snapshot.json
+worker.heartbeat
+guard.heartbeat
+.tmp-*
+*.bakreplace
+
+# Local archives and private notes; never publish
+.private/

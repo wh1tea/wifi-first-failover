@@ -1,0 +1,25 @@
+{
+  "Version": 1,
+  "CheckIntervalSeconds": 3,
+  "WifiWeakSignalPercent": 50,
+  "WifiGoodSignalPercent": 65,
+  "FailureThreshold": 3,
+  "RecoveryThreshold": 3,
+  "MinBackupDwellSeconds": 15,
+  "WifiPreferredMetric": 5,
+  "WifiDegradedMetric": 100,
+  "BackupPreferredMetric": 20,
+  "BackupStandbyMetric": 80,
+  "ProbeTimeoutMs": 1200,
+  "ProbeMinSuccess": 2,
+  "Targets": [
+    { "Address": "223.5.5.5", "Port": 443 },
+    { "Address": "223.6.6.6", "Port": 443 },
+    { "Address": "119.29.29.29", "Port": 53 }
+  ],
+  "BackupPriority": [ "Ethernet", "Tether" ],
+  "TetherPattern": "Remote NDIS|RNDIS|Apple Mobile Device|iPhone|iPad|Android|CDC NCM|Tether",
+  "VirtualPattern": "Hyper-V|vEthernet|VMware|VirtualBox|Virtual|Loopback|Wintun|WireGuard|Tailscale|ZeroTier|TAP|TUN|Bluetooth|WSL|VPN|Kernel Debug|WAN Miniport|Pseudo|Wi-Fi Direct",
+  "FlushDnsOnSwitch": true,
+  "LogMaxKB": 1024
+}
