@@ -14,6 +14,7 @@ When Wi-Fi is healthy, it becomes the preferred route. If Wi-Fi becomes weak, di
 - **Sticky backup**: the active backup is not replaced casually. Another healthy backup is selected only after the active one fails three consecutive checks. If no healthy backup exists, the tool prefers to stay on, or return to, Wi-Fi as the last chance for connectivity.
 - **Hardware and description based discovery**: works without fixed adapter aliases. If a phone is reconnected and `Ethernet 3` becomes another name, matching still works through descriptions such as RNDIS, Remote NDIS, Apple Mobile Device, and Android.
 - **Careful changes and restoration**: only `ActiveStore` metrics are changed, after saving each adapter's original `AutomaticMetric` and `InterfaceMetric` values. Normal uninstall, manual restore, or the guard task after an abnormal worker exit restores those values.
+- **Local proxy protection**: while the current user's Windows system proxy is enabled and points to a loopback endpoint (for example Clash on `127.0.0.1:7897`), the worker restores and preserves the original Windows metrics instead of promoting Wi-Fi. This keeps proxy egress on the baseline route and pauses automatic failover until the system proxy setting is disabled.
 - **Optional logon auto-start**: installation starts the tasks immediately, but logon auto-start is off by default. Enable it with `Set-AutoStart.ps1` or `Install.ps1 -AutoStart`.
 - **Verified uninstall**: before removing installed files, uninstall checks that scheduled tasks point to this tool and that the installed script's SHA256 still matches. If restoring metrics fails, the snapshot and disabled tasks are kept for a later retry.
 - **Config hot reload**: after editing `config.json` in the install directory, the worker validates and loads it on a later cycle. An invalid edit is logged while the previous valid configuration stays active.
@@ -42,7 +43,7 @@ When Wi-Fi is healthy, it becomes the preferred route. If Wi-Fi becomes weak, di
 Open PowerShell in the repository directory:
 
 ```powershell
-# Offline logic tests: 12 test cases, 114 assertions; no system changes
+# Offline logic tests: 13 test cases, 126 assertions; no system changes
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test.ps1
 
 # Read-only check: adapters, signal, and probe results; changes no metrics
@@ -134,6 +135,19 @@ State machine:
 
 A cycle takes about 3 seconds of polling plus real probe time. Switching is therefore not instant: leaving Wi-Fi typically takes at least roughly 6-10 seconds of consecutive failed cycles, and recovery also requires the 15-second dwell. Shorter intervals react faster but flap more easily near the margin. Do not make thresholds too aggressive if stability matters more than speed.
 
+## Local system proxy protection
+
+Proxy clients often open their upstream connections through the Windows default route. The probe targets are plain TCP endpoints reached from each adapter's own address; passing them proves local IP reachability, not that a proxy tunnel or its upstream service works on that adapter. Changing the default route underneath a working proxy can therefore break applications even while probes succeed.
+
+To avoid that:
+
+- On each cycle the worker reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` values `ProxyEnable` and `ProxyServer` for the current user. When the system proxy is enabled and any configured endpoint is loopback (`127.0.0.0/8`, `::1`, or `localhost`), it enters a proxy hold.
+- In a hold the worker restores original metrics if a snapshot exists, removes the snapshot, changes no metrics, and keeps the scheduler's original Windows routing. It does not choose an adapter, bond links, or alter proxy settings. `status.json` shows `Mode: Auto`, `SystemProxy.Active: true`, the local endpoints, and a `LastChangeReason` explaining the hold.
+- Entering and leaving the hold is logged once per transition. Laptop sleep/wake or task termination still leaves either the original metrics or an empty snapshot. The Guard fallback is unchanged.
+- Disabling the system proxy setting lets the next cycle resume the normal Auto startup decision. Re-enabling it restores the baseline again on the next cycle. Expect up to one polling interval plus probe time for either transition.
+
+This protection is intentionally conservative: while a local system proxy is enabled, Wi-Fi-first failover is paused and the proxy takes priority. It applies to the per-user WinINET system proxy; a remote-only proxy, a PAC-only configuration, per-application proxy settings, environment variables, or a TUN-mode client without a loopback system proxy do not trigger a hold. In those environments validate the tool with a dry run and real applications first.
+
 ## Configuration: `config.json`
 
 | Key | Default | Description |
@@ -175,6 +189,7 @@ Configuration is validated at startup and on every reload cycle. Unknown keys, o
 - **No gateway or DNS dependency for probes**: wired Ethernet and Wi-Fi do not need to share a gateway, and two backup tiers (physical Ethernet and phone tethering) are supported.
 - **Local logs only**: the tool writes only local `failover.log` and `status.json`. They contain discovered adapter names, IPv4 addresses, signals, and decisions. There is no upload or telemetry code.
 - **Failed hot reload keeps the last valid config**, so one typo does not crash the worker.
+- **Proxy hold is fail-safe**: it uses the existing restore path and never writes a snapshot in Auto mode. If another application enabled the system proxy, the original Windows metric values and routing preferences stay in effect.
 
 ## Known limitations and troubleshooting
 
@@ -186,10 +201,12 @@ Configuration is validated at startup and on every reload cycle. Unknown keys, o
 - Existing connections do not migrate when interface metrics change. Applications that reuse a connection established on the old adapter must reconnect before using the new preferred path. DNS cache flushing affects new resolutions only.
 - This tool changes interface metrics only. It does not actively disconnect, disable, or reconnect Wi-Fi adapters. Ordinary signal degradation is handled without dropping the link. If Wi-Fi is manually disabled and then re-enabled, or disabled by another tool, Windows may not reassociate automatically; reconnect manually or let the system restore Wi-Fi. The worker switches back once signal and probes meet the configured thresholds again.
 - If the log shows `Cycle error` or `Failed to set ... metric`, check `-Mode Status` and `failover.log` and confirm you are running as administrator. If a snapshot remains, run the installed script with `-Mode Restore` or stop the tasks and inspect the guard log before retrying. Do not manually delete `metrics-snapshot.json` while the worker is running.
+- If proxied sites fail while Wi-Fi itself appears healthy, run `-Mode Status`. `SystemProxy: ACTIVE` means failover is deliberately paused on the original route; test the proxy client over that route first. Raw TCP probe success does not validate TLS handshakes, proxy authentication, or upstream nodes.
 
 ## Testing and validation
 
-- `Test.ps1` uses offline AST extraction of pure functions and changes no adapters or tasks. It covers config validation, adapter classification, English and Chinese `netsh` layouts, hysteresis, startup selection, failure and recovery streaks, staying on Wi-Fi without a backup, recovery after three consecutive healthy checks plus dwell, backup failure selection, and fallback. Result: 12 tests and 114 assertions pass on both Windows PowerShell 5.1 and PowerShell 7.
+- `Test.ps1` uses offline AST extraction of pure functions and changes no adapters or tasks. It covers config validation, loopback proxy detection, adapter classification, English and Chinese `netsh` layouts, hysteresis, startup selection, failure and recovery streaks, staying on Wi-Fi without a backup, recovery after three consecutive healthy checks plus dwell, backup failure selection, and fallback. Result: 13 tests and 126 assertions pass on both Windows PowerShell 5.1 and PowerShell 7.
+- A real-machine regression on Windows 11 Pro covered the proxy hold: with a loopback proxy on `127.0.0.1:7897` and raw probes passing from both adapters, the previous behavior promoted Wi-Fi and proxied HTTPS handshakes failed. With the updated worker installed, `-Mode Status` reported `SystemProxy: ACTIVE`, the Worker and Guard tasks ran with logon triggers enabled, original IPv4 and IPv6 metrics were preserved, no snapshot existed, and HTTP requests to Google and GitHub through the proxy returned 204 and 200.
 - Real-machine integration testing on Windows 11 Pro covered live `Check`, dry runs, elevated installation, scheduled task execution, toggling logon auto-start, controlled failover, and uninstall with original metric restoration. With Wi-Fi initially disconnected, the tool moved from Auto to Backup on phone USB tethering, changed both IPv4 and IPv6 metrics, and later restored them.
 - With real Wi-Fi connected, an isolated state directory and temporary thresholds were used to validate live signal handling without installing tasks in that run. Healthy Wi-Fi entered Wifi mode and set Wi-Fi to 5 and phone tethering to 80 for both IPv4 and IPv6; new routes selected Wi-Fi. Raising the temporary weak threshold above the measured 85% produced `weak signal 85%` and switched to phone tethering after the required checks. Lowering temporary thresholds let the worker hot-reload and return to Wi-Fi after three healthy checks and the 15-second dwell. Separately, disabling the Wi-Fi adapter from an elevated shell caused automatic failover to reachable phone tethering; after explicit `netsh wlan connect`, the worker detected recovery and switched back automatically.
 - Those signal tests moved temporary thresholds around the observed signal to exercise the real signal-evaluation path. They did not generate physical weak signals or RF interference. The temporary thresholds existed only in an isolated directory; repository defaults were unchanged. The archive contains no local SSID, credentials, or other private configuration.

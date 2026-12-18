@@ -12,6 +12,11 @@
   Guard mode restores the original metrics if the worker disappears while metrics
   are still modified. Restore mode restores them once from the saved snapshot.
 
+  While a per-user Windows system proxy points at a loopback endpoint, the worker
+  keeps the original Windows metrics and pauses failover so the proxy client's
+  egress path is not changed underneath it. Normal operation resumes when that
+  proxy setting is disabled.
+
 .PARAMETER Mode
   Worker (default), Guard, Restore, Check, or Status.
 
@@ -448,6 +453,67 @@ function Get-DesiredMetricPlan {
     return $plan
 }
 
+# ---------- Local system proxy detection ----------
+
+function ConvertFrom-WinInetProxySettings {
+    param($ProxyEnable, [string]$ProxyServer = '')
+    $enabled = $false
+    $enableNumber = 0
+    if ([int]::TryParse(([string]$ProxyEnable).Trim(), [ref]$enableNumber)) { $enabled = ($enableNumber -eq 1) }
+    $serverText = ''
+    if ($null -ne $ProxyServer) { $serverText = $ProxyServer.Trim() }
+    $localEndpoints = @()
+    if ($enabled -and $serverText) {
+        foreach ($part in @($serverText -split ';')) {
+            $piece = $part.Trim()
+            if (-not $piece) { continue }
+            $endpoint = $piece
+            if ($piece.Contains('=')) {
+                $eq = $piece.IndexOf('=')
+                $protocol = $piece.Substring(0, $eq).Trim().ToLowerInvariant()
+                if ($protocol -notin @('http','https','socks','ftp')) { continue }
+                $endpoint = $piece.Substring($eq + 1).Trim()
+            }
+            if (-not $endpoint) { continue }
+            $endpoint = [regex]::Replace($endpoint, '^[a-zA-Z][a-zA-Z0-9+.-]*://', '')
+            $uri = $null
+            if (-not [System.Uri]::TryCreate('http://' + $endpoint, [System.UriKind]::Absolute, [ref]$uri)) { continue }
+            $hostName = ([string]$uri.Host).Trim('[',']')
+            $isLoopback = $hostName.Equals('localhost', [System.StringComparison]::OrdinalIgnoreCase)
+            $address = $null
+            if (-not $isLoopback -and [System.Net.IPAddress]::TryParse($hostName, [ref]$address)) {
+                $isLoopback = [System.Net.IPAddress]::IsLoopback($address)
+            }
+            if ($isLoopback -and ($localEndpoints -notcontains $endpoint)) { $localEndpoints += $endpoint }
+        }
+    }
+    $reason = 'disabled or not configured'
+    if ($enabled -and $localEndpoints.Count -gt 0) { $reason = 'enabled loopback proxy' }
+    elseif ($enabled) { $reason = 'enabled without a loopback endpoint' }
+    return [pscustomobject]@{
+        Active      = ($enabled -and $localEndpoints.Count -gt 0)
+        ProxyEnable = ([string]$ProxyEnable)
+        ProxyServer = $serverText
+        Endpoints   = @($localEndpoints)
+        Reason      = $reason
+    }
+}
+
+function Get-SystemProxyState {
+    $proxyEnable = $null
+    $proxyServer = ''
+    try {
+        $settings = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+        $enableProp = $settings.PSObject.Properties['ProxyEnable']
+        $serverProp = $settings.PSObject.Properties['ProxyServer']
+        if ($null -ne $enableProp) { $proxyEnable = $enableProp.Value }
+        if ($null -ne $serverProp -and $null -ne $serverProp.Value) { $proxyServer = [string]$serverProp.Value }
+    } catch {
+        return ConvertFrom-WinInetProxySettings -ProxyEnable $null -ProxyServer ''
+    }
+    return ConvertFrom-WinInetProxySettings -ProxyEnable $proxyEnable -ProxyServer $proxyServer
+}
+
 # ---------- State machine ----------
 
 function New-MonitorState {
@@ -746,7 +812,7 @@ function Restore-Metrics {
 # ---------- Status ----------
 
 function Write-StatusFile {
-    param([hashtable]$State, $Observation, $WifiSnapshot, [bool]$DryRun)
+    param([hashtable]$State, $Observation, $WifiSnapshot, [bool]$DryRun, $SystemProxy = $null)
     $list = @()
     foreach ($a in @($Observation.Adapters)) {
         $m4 = $null
@@ -757,9 +823,13 @@ function Write-StatusFile {
             Key = $a.Key; Kind = $a.Kind; Name = $a.Name; Description = $a.Description; InterfaceIndex = $a.InterfaceIndex; Status = $a.Status; Ipv4 = $a.Ipv4; Signal = $a.Signal; Healthy = [bool]$a.Healthy; ProbeSuccess = $a.ProbeSuccess; ProbeAttempted = $a.ProbeAttempted; ProbeAvgMs = $a.ProbeAvgMs; IPv4Metric = $m4; IPv6Metric = $m6
         }
     }
+    $proxyOut = [ordered]@{ Active = $false; Endpoints = @(); Reason = 'not sampled' }
+    if ($null -ne $SystemProxy) {
+        $proxyOut = [ordered]@{ Active = [bool]$SystemProxy.Active; Endpoints = @($SystemProxy.Endpoints); Reason = [string]$SystemProxy.Reason }
+    }
     $now = Get-Date
     $s = [ordered]@{
-        UpdatedAt = $now.ToString('o'); WorkerPid = $PID; Mode = $State.Mode; ActiveKey = $State.ActiveKey; ActiveName = $State.ActiveName; LastChangeReason = $State.LastChangeReason; WifiFailStreak = $State.WifiFailStreak; BackupFailStreak = $State.BackupFailStreak; WifiGoodStreak = $State.WifiGoodStreak; DwellSeconds = [math]::Round((($now.ToUniversalTime() - [datetime]$State.DwellStartUtc).TotalSeconds), 1); Wifi = $WifiSnapshot; Adapters = $list; SnapshotPresent = (Test-Path -LiteralPath $script:Paths.Snapshot -PathType Leaf); DryRun = $DryRun
+        UpdatedAt = $now.ToString('o'); WorkerPid = $PID; Mode = $State.Mode; ActiveKey = $State.ActiveKey; ActiveName = $State.ActiveName; LastChangeReason = $State.LastChangeReason; WifiFailStreak = $State.WifiFailStreak; BackupFailStreak = $State.BackupFailStreak; WifiGoodStreak = $State.WifiGoodStreak; DwellSeconds = [math]::Round((($now.ToUniversalTime() - [datetime]$State.DwellStartUtc).TotalSeconds), 1); Wifi = $WifiSnapshot; Adapters = $list; SnapshotPresent = (Test-Path -LiteralPath $script:Paths.Snapshot -PathType Leaf); SystemProxy = $proxyOut; DryRun = $DryRun
     }
     $path = $script:Paths.Status
     if ($DryRun) { $path = $script:Paths.DryRunStatus }
@@ -804,6 +874,10 @@ function Show-StatusInfo {
     Write-Host ("UpdatedAt: {0}    WorkerPid: {1}    Mode: {2}    Active: {3}" -f $s.UpdatedAt, $s.WorkerPid, $s.Mode, $s.ActiveName)
     Write-Host ("Reason: {0}" -f $s.LastChangeReason)
     Write-Host ("Streaks: wifiFail={0} backupFail={1} wifiGood={2} dwell={3}s    SnapshotPresent={4}" -f $s.WifiFailStreak, $s.BackupFailStreak, $s.WifiGoodStreak, $s.DwellSeconds, $s.SnapshotPresent)
+    if ($s.PSObject.Properties['SystemProxy'] -and $null -ne $s.SystemProxy) {
+        if ($s.SystemProxy.Active) { Write-Host ("SystemProxy: ACTIVE on {0} - original Windows metrics kept; failover paused" -f (@($s.SystemProxy.Endpoints) -join ', ')) }
+        else { Write-Host 'SystemProxy: not holding failover' }
+    }
     if ($s.Wifi) { Write-Host ("Wi-Fi candidate: {0}; signal={1}; usable={2}; stays={3}; good={4}" -f $s.Wifi.Name, $s.Wifi.Signal, $s.Wifi.Usable, $s.Wifi.Stays, $s.Wifi.Good) }
     $rows = @($s.Adapters | ForEach-Object {
         [pscustomobject]@{ Kind = $_.Kind; Name = $_.Name; Status = $_.Status; IPv4 = $_.Ipv4; Signal = $_.Signal; Healthy = $_.Healthy; Probes = ("{0}/{1}" -f $_.ProbeSuccess, $_.ProbeAttempted); AvgMs = $_.ProbeAvgMs; MetricV4 = ("{0}/{1}" -f $_.IPv4Metric.Metric, $_.IPv4Metric.Auto); MetricV6 = ("{0}/{1}" -f $_.IPv6Metric.Metric, $_.IPv6Metric.Auto) }
@@ -822,6 +896,7 @@ function Invoke-WorkerMode {
         $state = New-MonitorState
         $configStamp = (Get-Item -LiteralPath $script:ConfigPath).LastWriteTimeUtc
         $cycle = 0
+        $proxyHold = $false
         Write-Log 'INFO' ("Worker started (PID {0}, dryRun={1}); config={2}; state={3}" -f $PID, [bool]$DryRun, $script:ConfigPath, $script:StateDir)
         while ($true) {
             Update-Heartbeat -Path $script:Paths.WorkerHeartbeat
@@ -839,22 +914,34 @@ function Invoke-WorkerMode {
                     $configStamp = $stamp
                 }
                 $cfg = $script:Config
+                $proxyState = Get-SystemProxyState
                 $obs = Get-Observation -Config $cfg
                 $ws = Get-WifiSnapshot -Observation $obs -Config $cfg
-                $prevMode = $state.Mode
-                $prevActive = $state.ActiveKey
-                $decision = Step-MonitorState -State $state -Wifi $ws -Backups $obs.Backups -Config $cfg -NowUtc ((Get-Date).ToUniversalTime())
-                if ($decision.Switched) {
-                    $activeLabel = 'none'
-                    if ($state.ActiveName) { $activeLabel = [string]$state.ActiveName }
-                    Write-Log 'INFO' ("Mode {0} -> {1}; active={2}; reason={3}" -f $prevMode, $state.Mode, $activeLabel, $decision.Reason)
+                if ($proxyState.Active) {
+                    $endpointLabel = (@($proxyState.Endpoints) -join ', ')
+                    if (-not $proxyHold) {
+                        Write-Log 'INFO' ("Local system proxy detected ({0}); pausing failover and keeping original Windows metrics." -f $endpointLabel)
+                    }
+                    $state = New-MonitorState
+                    $state.LastChangeReason = ("Local system proxy {0} is enabled; keeping original Windows metrics and pausing failover" -f $endpointLabel)
+                    $proxyHold = $true
+                    Sync-Metrics -Config $cfg -Observation $obs -Mode 'Auto' -ActiveKey '' -DryRun ([bool]$DryRun)
+                } else {
+                    if ($proxyHold) { Write-Log 'INFO' 'Local system proxy no longer active; resuming automatic failover.'; $proxyHold = $false }
+                    $prevMode = $state.Mode
+                    $decision = Step-MonitorState -State $state -Wifi $ws -Backups $obs.Backups -Config $cfg -NowUtc ((Get-Date).ToUniversalTime())
+                    if ($decision.Switched) {
+                        $activeLabel = 'none'
+                        if ($state.ActiveName) { $activeLabel = [string]$state.ActiveName }
+                        Write-Log 'INFO' ("Mode {0} -> {1}; active={2}; reason={3}" -f $prevMode, $state.Mode, $activeLabel, $decision.Reason)
+                    }
+                    Sync-Metrics -Config $cfg -Observation $obs -Mode $state.Mode -ActiveKey ([string]$state.ActiveKey) -DryRun ([bool]$DryRun)
+                    if ($decision.Switched -and -not $DryRun -and [bool]$cfg.FlushDnsOnSwitch) {
+                        try { Clear-DnsClientCache -ErrorAction Stop; Write-Log 'INFO' 'DNS client cache flushed.' }
+                        catch { Write-Log 'WARN' ("DNS flush failed: {0}" -f $_.Exception.Message) }
+                    }
                 }
-                Sync-Metrics -Config $cfg -Observation $obs -Mode $state.Mode -ActiveKey ([string]$state.ActiveKey) -DryRun ([bool]$DryRun)
-                if ($decision.Switched -and -not $DryRun -and [bool]$cfg.FlushDnsOnSwitch) {
-                    try { Clear-DnsClientCache -ErrorAction Stop; Write-Log 'INFO' 'DNS client cache flushed.' }
-                    catch { Write-Log 'WARN' ("DNS flush failed: {0}" -f $_.Exception.Message) }
-                }
-                Write-StatusFile -State $state -Observation $obs -WifiSnapshot $ws -DryRun ([bool]$DryRun)
+                Write-StatusFile -State $state -Observation $obs -WifiSnapshot $ws -DryRun ([bool]$DryRun) -SystemProxy $proxyState
             } catch {
                 Write-Log 'ERROR' ("Cycle error: {0}" -f $_.Exception.Message)
             }

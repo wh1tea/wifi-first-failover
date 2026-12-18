@@ -16,7 +16,8 @@ if ($parseErrors.Count -gt 0) { throw ("Syntax errors in WifiFirstFailover.ps1: 
 $needed = @(
     'Get-DefaultConfig', 'ConvertTo-RangeInt', 'ConvertTo-ValidatedConfig',
     'Get-AdapterKind', 'ConvertFrom-WlanInterfacesOutput', 'Get-WifiSnapshot',
-    'Select-Backup', 'Get-DesiredMetricPlan', 'New-MonitorState', 'Step-MonitorState'
+    'Select-Backup', 'Get-DesiredMetricPlan', 'ConvertFrom-WinInetProxySettings',
+    'New-MonitorState', 'Step-MonitorState'
 )
 $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($needed -contains $n.Name) }, $true))
 foreach ($name in $needed) {
@@ -123,6 +124,28 @@ try {
         $f = $base.Clone(); $f.VirtualPattern = '[unclosed'
         Assert-Throws { ConvertTo-ValidatedConfig -InputConfig $f } 'bad virtual regex'
         Assert-Throws { ConvertTo-ValidatedConfig -InputConfig ([pscustomobject]@{ Nope = 1 }) } 'unknown key'
+    }
+
+    Test-Case 'loopback system proxy detection is conservative and protocol-aware' {
+        $off = ConvertFrom-WinInetProxySettings -ProxyEnable 0 -ProxyServer '127.0.0.1:7897'
+        Assert-Equal $off.Active $false 'disabled proxy is not active'
+        Assert-Equal @($off.Endpoints).Count 0 'disabled proxy has no endpoints'
+        $plain = ConvertFrom-WinInetProxySettings -ProxyEnable 1 -ProxyServer '127.0.0.1:7897'
+        Assert-Equal $plain.Active $true 'enabled IPv4 loopback proxy holds failover'
+        Assert-Equal @($plain.Endpoints)[0] '127.0.0.1:7897' 'IPv4 endpoint preserved'
+        $perProtocol = ConvertFrom-WinInetProxySettings -ProxyEnable '1' -ProxyServer 'ftp=proxy.example:21;http=127.0.0.1:7897;https=localhost:7897;socks=[::1]:7898'
+        Assert-Equal $perProtocol.Active $true 'per-protocol settings with loopback endpoints hold failover'
+        Assert-Equal @($perProtocol.Endpoints).Count 3 'only loopback endpoints are listed'
+        Assert-Equal @($perProtocol.Endpoints)[2] '[::1]:7898' 'IPv6 loopback endpoint preserved'
+        $octet = ConvertFrom-WinInetProxySettings -ProxyEnable 1 -ProxyServer 'http=http://127.12.34.56:8080'
+        Assert-Equal $octet.Active $true '127/8 address and scheme are accepted'
+        $remote = ConvertFrom-WinInetProxySettings -ProxyEnable 1 -ProxyServer 'http=10.0.0.2:7897;https=proxy.example:7897'
+        Assert-Equal $remote.Active $false 'remote proxy does not pause failover'
+        Assert-Equal @($remote.Endpoints).Count 0 'remote proxy is not listed as local'
+        $blank = ConvertFrom-WinInetProxySettings -ProxyEnable 1 -ProxyServer ' '
+        Assert-Equal $blank.Active $false 'enabled proxy with no server is not active'
+        $invalid = ConvertFrom-WinInetProxySettings -ProxyEnable 'yes' -ProxyServer '127.0.0.1:7897'
+        Assert-Equal $invalid.Active $false 'non-numeric enable flag is treated as disabled'
     }
 
     Test-Case 'adapter classification is by hardware/description, not alias' {
